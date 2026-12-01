@@ -16,7 +16,7 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode');
 const config = require('../app/config');
 const logger = require('../utils/logger');
-const { sleep } = require('../utils/helpers');
+const { sleep, classifyInitError } = require('../utils/helpers');
 const { getChromiumPath } = require('../utils/chromium');
 const { makePhone } = require('./phoneStore');
 const { EVENTS } = require('../socket/events');
@@ -382,19 +382,14 @@ async function connectPhone(sess, phoneId, io) {
   setPhoneWatchdog(sess, phoneId, io);
 
   phone.client.initialize().catch(async err => {
-    logger.error(`[${sessionId}:${phoneId}] Falha ao inicializar cliente:`, err.message);
+    logger.error(`[${sessionId}:${phoneId}] Falha ao inicializar cliente:`, err?.message ?? String(err));
     clearPhoneWatchdog(phone);
-    try { phone.client.destroy(); } catch {}
-    phone.client = null;
+    await destroyClientAndWait(phone);
     phone.status = 'disconnected';
 
-    const isAlreadyRunning = err.message.includes('already running');
-    const isContextError =
-      err.message.includes('context') ||
-      err.message.includes('Target closed') ||
-      err.message.includes('detached');
+    const kind = classifyInitError(err);
 
-    if (isAlreadyRunning) {
+    if (kind === 'already_running') {
       // Sessão OK — só o processo Chrome anterior ficou zumbi. Limpa apenas o lock.
       const lock = path.join(config.sessionDir, sessionId, phoneId, `session-${sessionId}_${phoneId}`, 'SingletonLock');
       try { fs.unlinkSync(lock); } catch {}
@@ -404,13 +399,21 @@ async function connectPhone(sess, phoneId, io) {
         status: 'error',
         message: 'Processo anterior em execução foi encerrado. Clique em Conectar.',
       });
-    } else {
+    } else if (kind === 'context') {
       const authDir = path.join(config.sessionDir, sessionId, phoneId);
-      await fs.promises.rm(authDir, { recursive: true, force: true }).catch(() => {});
-      logger.info(`[${sessionId}:${phoneId}] LocalAuth limpo após falha de inicialização`);
-      const msg = isContextError
-        ? 'Sessão anterior inválida. Clique em Conectar para gerar um novo QR.'
-        : 'Falha ao abrir o navegador. Verifique se o Google Chrome está instalado.';
+      const removed = await removeAuthDir(authDir, sessionId, phoneId);
+      if (removed) logger.info(`[${sessionId}:${phoneId}] LocalAuth limpo após falha de inicialização`);
+      emitToSession(sessionId, io, EVENTS.PHONE_STATUS, {
+        phoneId,
+        status: 'error',
+        message: 'Sessão anterior inválida. Clique em Conectar para gerar um novo QR.',
+      });
+    } else {
+      // browser_launch / transient: preserva o LocalAuth — apagar aqui força novo QR
+      // por causa de falhas que nada têm a ver com a sessão (ex: corrida de injeção do wwebjs).
+      const msg = kind === 'browser_launch'
+        ? 'Falha ao abrir o navegador. Verifique se o Google Chrome está instalado.'
+        : 'Falha ao inicializar o WhatsApp. Clique em Conectar para tentar novamente.';
       emitToSession(sessionId, io, EVENTS.PHONE_STATUS, { phoneId, status: 'error', message: msg });
     }
     _emitPhonesList(sess, sessionId, io);

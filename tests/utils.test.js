@@ -1,6 +1,6 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizePhone, removeNinthDigit, personalizeMessage, sanitizeSessionId } = require('../src/utils/helpers');
+const { normalizePhone, removeNinthDigit, personalizeMessage, sanitizeSessionId, classifyInitError } = require('../src/utils/helpers');
 
 // ── normalizePhone ──────────────────────────────────────────────────────────
 
@@ -157,5 +157,36 @@ describe('sanitizeSessionId', () => {
 
   test('aceita combinação de letras, números, hífen e underscore', () => {
     assert.equal(sanitizeSessionId('yuri-2024_test'), 'yuri-2024_test');
+  });
+});
+
+// ── classifyInitError ───────────────────────────────────────────────────────
+
+describe('classifyInitError', () => {
+  test('corrida de injeção do wwebjs é transitória (não apaga LocalAuth)', () => {
+    assert.equal(classifyInitError(new Error("Cannot read properties of null (reading 'Socket')")), 'transient');
+  });
+
+  test('aceita string lançada pelo wwebjs (auth timeout)', () => {
+    assert.equal(classifyInitError('auth timeout'), 'transient');
+  });
+
+  test('null/undefined não quebra', () => {
+    assert.equal(classifyInitError(undefined), 'transient');
+    assert.equal(classifyInitError(null), 'transient');
+  });
+
+  test('Chrome já rodando', () => {
+    assert.equal(classifyInitError(new Error('The browser is already running for C:/x')), 'already_running');
+  });
+
+  test('falha ao abrir o navegador', () => {
+    assert.equal(classifyInitError(new Error('Failed to launch the browser process!')), 'browser_launch');
+  });
+
+  test('erros de contexto continuam limpando sessão', () => {
+    assert.equal(classifyInitError(new Error('Execution context was destroyed')), 'context');
+    assert.equal(classifyInitError(new Error('Protocol error: Target closed.')), 'context');
+    assert.equal(classifyInitError(new Error('Navigating frame was detached')), 'context');
   });
 });

@@ -27,7 +27,23 @@ function personalizeMessage(template, rowData) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+/**
+ * Classifica o erro de client.initialize() para decidir se o LocalAuth deve ser apagado.
+ * Só 'context' justifica apagar a sessão; os demais preservam o login do usuário.
+ * Aceita Error ou string (whatsapp-web.js lança strings, ex: 'auth timeout').
+ * @param {unknown} err
+ * @returns {'already_running'|'browser_launch'|'context'|'transient'}
+ */
+function classifyInitError(err) {
+  const msg = String(err?.message ?? err ?? '');
+  if (msg.includes('already running')) return 'already_running';
+  if (/Failed to launch|Could not find|ENOENT|spawn /i.test(msg)) return 'browser_launch';
+  if (msg.includes('context') || msg.includes('Target closed') || msg.includes('detached')) return 'context';
+  return 'transient';
+}
+
 module.exports = {
+  classifyInitError,
   sanitizeSessionId,
   normalizePhone,
   removeNinthDigit,
