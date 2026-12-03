@@ -16,7 +16,7 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode');
 const config = require('../app/config');
 const logger = require('../utils/logger');
-const { sleep, classifyInitError } = require('../utils/helpers');
+const { sleep, classifyInitError, parsePinnedVersion } = require('../utils/helpers');
 const { getChromiumPath } = require('../utils/chromium');
 const { makePhone } = require('./phoneStore');
 const { EVENTS } = require('../socket/events');
@@ -44,21 +44,28 @@ const WATCHDOG_DELAYS = [
 const WA_VERSION_CACHE_DIR = path.join(config.cacheDir, 'wa-version');
 const WA_VERSION_PIN_FILE = path.join(WA_VERSION_CACHE_DIR, 'pinned-version.txt');
 
+// O pin expira (WA_VERSION_PIN_TTL_MS): o whatsapp-web.js serve o HTML cacheado em
+// TODA navegação, e o WhatsApp força logout de builds antigos — um pin velho prende
+// o cliente num loop de logout/reload ("EBUSY ... lockfile" + "Waiting failed").
 function readPinnedWaVersion() {
-  try {
-    return fs.readFileSync(WA_VERSION_PIN_FILE, 'utf-8').trim() || undefined;
-  } catch {
-    return undefined;
-  }
+  let raw;
+  try { raw = fs.readFileSync(WA_VERSION_PIN_FILE, 'utf-8'); } catch { return undefined; }
+  return parsePinnedVersion(raw, Date.now(), config.WA_VERSION_PIN_TTL_MS);
 }
 
 function writePinnedWaVersion(version) {
+  // Não renova a data se a versão é a mesma — senão o pin nunca expiraria
+  if (!version || readPinnedWaVersion() === version) return;
   try {
     fs.mkdirSync(WA_VERSION_CACHE_DIR, { recursive: true });
-    fs.writeFileSync(WA_VERSION_PIN_FILE, version);
+    fs.writeFileSync(WA_VERSION_PIN_FILE, JSON.stringify({ version, pinnedAt: Date.now() }));
   } catch (err) {
     logger.warn(`Falha ao gravar versão pinada do WhatsApp Web: ${err.message}`);
   }
+}
+
+function clearPinnedWaVersion() {
+  try { fs.unlinkSync(WA_VERSION_PIN_FILE); } catch {}
 }
 
 /**
@@ -232,12 +239,15 @@ async function connectPhone(sess, phoneId, io) {
   const lockFile = path.join(config.sessionDir, sessionId, phoneId, `session-${sessionId}_${phoneId}`, 'SingletonLock');
   try { fs.unlinkSync(lockFile); logger.info(`[${sessionId}:${phoneId}] SingletonLock removido`); } catch {}
 
-  phone.client = new Client({
+  const pinnedVersion = readPinnedWaVersion();
+  if (pinnedVersion) logger.info(`[${sessionId}:${phoneId}] WhatsApp Web pinado em ${pinnedVersion}`);
+
+  const client = new Client({
     authStrategy: new LocalAuth({
       clientId: `${sessionId}_${phoneId}`,
       dataPath: path.join(config.sessionDir, sessionId, phoneId),
     }),
-    webVersion: readPinnedWaVersion(),
+    webVersion: pinnedVersion,
     webVersionCache: {
       type: 'local',
       path: WA_VERSION_CACHE_DIR,
@@ -262,8 +272,14 @@ async function connectPhone(sess, phoneId, io) {
       ],
     },
   });
+  phone.client = client;
 
-  phone.client.on('qr', async qr => {
+  // Eventos de um client antigo (já substituído por um connectPhone mais novo)
+  // não podem mexer no estado nem destruir o client atual.
+  const isStale = () => phone.client !== client;
+
+  client.on('qr', async qr => {
+    if (isStale()) return;
     phone.status = 'qr';
     const qrImage = await qrcode.toDataURL(qr);
     emitToSession(sessionId, io, EVENTS.PHONE_QR, { phoneId, phoneName: phone.name, qr: qrImage });
@@ -271,7 +287,8 @@ async function connectPhone(sess, phoneId, io) {
     _emitPhonesList(sess, sessionId, io);
   });
 
-  phone.client.on('loading_screen', percent => {
+  client.on('loading_screen', percent => {
+    if (isStale()) return;
     phone.status = 'connecting';
     emitToSession(sessionId, io, EVENTS.PHONE_STATUS, {
       phoneId,
@@ -281,7 +298,8 @@ async function connectPhone(sess, phoneId, io) {
     setPhoneWatchdog(sess, phoneId, io);
   });
 
-  phone.client.on('authenticated', () => {
+  client.on('authenticated', () => {
+    if (isStale()) return;
     phone.status = 'connecting';
     emitToSession(sessionId, io, EVENTS.PHONE_STATUS, {
       phoneId,
@@ -292,7 +310,8 @@ async function connectPhone(sess, phoneId, io) {
     _emitPhonesList(sess, sessionId, io);
   });
 
-  phone.client.on('ready', async () => {
+  client.on('ready', async () => {
+    if (isStale()) return;
     clearPhoneWatchdog(phone);
     phone.status = 'ready';
     phone.lastActivityAt = Date.now();
@@ -321,7 +340,7 @@ async function connectPhone(sess, phoneId, io) {
         startPhoneHeartbeat(sess, phoneId, io); // R4
         // Só pina a versão depois que getChats confirmou que ela funciona
         try {
-          const waVersion = await phone.client.getWWebVersion();
+          const waVersion = await client.getWWebVersion();
           writePinnedWaVersion(waVersion);
         } catch {}
       }
@@ -346,7 +365,20 @@ async function connectPhone(sess, phoneId, io) {
     }
   });
 
-  phone.client.on('disconnected', reason => {
+  client.on('disconnected', reason => {
+    if (isStale()) return;
+
+    // Logout forçado pelo WhatsApp antes de ficar pronto, com versão pinada:
+    // quase sempre é build expirado. Despina e reinicia com a versão atual.
+    if (reason === 'LOGOUT' && phone.status !== 'ready' && pinnedVersion) {
+      logger.warn(`[${sessionId}:${phoneId}] Logout durante inicialização com WhatsApp Web pinado em ${pinnedVersion} — despinando e reiniciando`);
+      clearPinnedWaVersion();
+      connectPhone(sess, phoneId, io).catch(err =>
+        logger.error(`[${sessionId}:${phoneId}] Erro ao reiniciar após despinar versão:`, err)
+      );
+      return;
+    }
+
     clearPhoneWatchdog(phone);
     clearPhoneHeartbeat(phone); // R4
     phone.status = 'disconnected';
@@ -360,7 +392,8 @@ async function connectPhone(sess, phoneId, io) {
     _emitPhonesList(sess, sessionId, io);
   });
 
-  phone.client.on('auth_failure', async () => {
+  client.on('auth_failure', async () => {
+    if (isStale()) return;
     clearPhoneWatchdog(phone);
     clearPhoneHeartbeat(phone); // R4
     phone.status = 'disconnected';
@@ -381,8 +414,14 @@ async function connectPhone(sess, phoneId, io) {
   _emitPhonesList(sess, sessionId, io);
   setPhoneWatchdog(sess, phoneId, io);
 
-  phone.client.initialize().catch(async err => {
+  client.initialize().catch(async err => {
+    if (isStale()) {
+      logger.info(`[${sessionId}:${phoneId}] Falha de client antigo ignorada: ${err?.message ?? String(err)}`);
+      return;
+    }
     logger.error(`[${sessionId}:${phoneId}] Falha ao inicializar cliente:`, err?.message ?? String(err));
+    // Versão pinada pode estar expirada — a próxima tentativa usa a versão atual
+    if (pinnedVersion) clearPinnedWaVersion();
     clearPhoneWatchdog(phone);
     await destroyClientAndWait(phone);
     phone.status = 'disconnected';

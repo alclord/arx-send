@@ -42,7 +42,28 @@ function classifyInitError(err) {
   return 'transient';
 }
 
+/**
+ * Lê o conteúdo do arquivo de versão pinada do WhatsApp Web.
+ * O pin expira: o WhatsApp força logout de builds antigos, e como o
+ * whatsapp-web.js serve o HTML cacheado em toda navegação, um pin velho
+ * prende o cliente num loop de logout/reload sem nunca mostrar o QR.
+ * Formato legado (texto puro, sem data) é tratado como expirado.
+ * @param {string|undefined} raw
+ * @param {number} now
+ * @param {number} ttlMs
+ * @returns {string|undefined}
+ */
+function parsePinnedVersion(raw, now, ttlMs) {
+  let data;
+  try { data = JSON.parse(String(raw ?? '')); } catch { return undefined; }
+  if (!data || typeof data.version !== 'string' || !data.version) return undefined;
+  const age = now - Number(data.pinnedAt);
+  if (!Number.isFinite(age) || age < 0 || age > ttlMs) return undefined;
+  return data.version;
+}
+
 module.exports = {
+  parsePinnedVersion,
   classifyInitError,
   sanitizeSessionId,
   normalizePhone,

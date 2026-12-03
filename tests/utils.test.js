@@ -1,6 +1,6 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizePhone, removeNinthDigit, personalizeMessage, sanitizeSessionId, classifyInitError } = require('../src/utils/helpers');
+const { normalizePhone, removeNinthDigit, personalizeMessage, sanitizeSessionId, classifyInitError, parsePinnedVersion } = require('../src/utils/helpers');
 
 // ── normalizePhone ──────────────────────────────────────────────────────────
 
@@ -188,5 +188,38 @@ describe('classifyInitError', () => {
     assert.equal(classifyInitError(new Error('Execution context was destroyed')), 'context');
     assert.equal(classifyInitError(new Error('Protocol error: Target closed.')), 'context');
     assert.equal(classifyInitError(new Error('Navigating frame was detached')), 'context');
+  });
+});
+
+// ── parsePinnedVersion ──────────────────────────────────────────────────────
+
+describe('parsePinnedVersion', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.UTC(2026, 11, 3);
+
+  test('pin válido dentro do TTL', () => {
+    const raw = JSON.stringify({ version: '2.3000.1', pinnedAt: now - DAY });
+    assert.equal(parsePinnedVersion(raw, now, 7 * DAY), '2.3000.1');
+  });
+
+  test('pin expirado é ignorado (WhatsApp rejeita builds antigos)', () => {
+    const raw = JSON.stringify({ version: '2.3000.1', pinnedAt: now - 8 * DAY });
+    assert.equal(parsePinnedVersion(raw, now, 7 * DAY), undefined);
+  });
+
+  test('formato legado (texto puro, sem data) é tratado como expirado', () => {
+    assert.equal(parsePinnedVersion('2.3000.1', now, 7 * DAY), undefined);
+  });
+
+  test('conteúdo vazio, inválido ou ausente não quebra', () => {
+    assert.equal(parsePinnedVersion('', now, 7 * DAY), undefined);
+    assert.equal(parsePinnedVersion(undefined, now, 7 * DAY), undefined);
+    assert.equal(parsePinnedVersion('{"version":""}', now, 7 * DAY), undefined);
+    assert.equal(parsePinnedVersion('{quebrado', now, 7 * DAY), undefined);
+  });
+
+  test('data no futuro (relógio alterado) é tratada como inválida', () => {
+    const raw = JSON.stringify({ version: '2.3000.1', pinnedAt: now + DAY });
+    assert.equal(parsePinnedVersion(raw, now, 7 * DAY), undefined);
   });
 });

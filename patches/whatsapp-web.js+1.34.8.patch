@@ -1,3 +1,53 @@
+diff --git a/node_modules/whatsapp-web.js/src/Client.js b/node_modules/whatsapp-web.js/src/Client.js
+index 62de539..6bcb02a 100644
+--- a/node_modules/whatsapp-web.js/src/Client.js
++++ b/node_modules/whatsapp-web.js/src/Client.js
+@@ -547,21 +547,33 @@ class Client extends EventEmitter {
+             const isLogout =
+                 frame.url().includes('post_logout=1') || this.lastLoggedOut;
+ 
+-            if (isLogout) {
+-                this.emit(Events.DISCONNECTED, 'LOGOUT');
+-                await this.authStrategy.logout();
+-                await this.authStrategy.beforeBrowserInitialized();
+-                await this.authStrategy.afterBrowserInitialized();
+-                this.lastLoggedOut = false;
+-            }
++            try {
++                if (isLogout) {
++                    this.emit(Events.DISCONNECTED, 'LOGOUT');
++                    // On Windows rm() fails with EBUSY while Chrome holds the
++                    // profile lockfile — must not abort the re-inject below.
++                    try {
++                        await this.authStrategy.logout();
++                    } catch {
++                        // ignore
++                    }
++                    await this.authStrategy.beforeBrowserInitialized();
++                    await this.authStrategy.afterBrowserInitialized();
++                    this.lastLoggedOut = false;
++                }
+ 
+-            const storeAvailable = await this.pupPage.evaluate(() => {
+-                return typeof window.WWebJS !== 'undefined';
+-            });
++                const storeAvailable = await this.pupPage.evaluate(() => {
++                    return typeof window.WWebJS !== 'undefined';
++                });
+ 
+-            if (!isLogout && storeAvailable) return;
++                if (!isLogout && storeAvailable) return;
+ 
+-            await this.inject();
++                await this.inject();
++            } catch {
++                // Another navigation or destroy() happened mid-handler
++                // ("Execution context was destroyed", "detached Frame").
++                // The next framenavigated / initialize() handles it.
++            }
+         });
+     }
+ 
 diff --git a/node_modules/whatsapp-web.js/src/util/Injected/Utils.js b/node_modules/whatsapp-web.js/src/util/Injected/Utils.js
 index cc8f47f..821d8c9 100644
 --- a/node_modules/whatsapp-web.js/src/util/Injected/Utils.js
